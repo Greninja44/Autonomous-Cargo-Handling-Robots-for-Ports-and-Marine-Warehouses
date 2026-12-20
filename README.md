@@ -40,24 +40,6 @@ This project is a working platform for that problem. It covers the navigation, p
 supervision and task layers an autonomous cargo handler needs, on hardware that's cheap enough to
 iterate on.
 
----
-
-## Capabilities
-
-| Area | Status | What it does |
-|---|---|---|
-| **Remote supervision** | ✅ Working | Browser dashboard with live telemetry, camera, LiDAR, map and logs |
-| **Manual control** | ✅ Working | Joystick, keyboard or gamepad driving, with server-side speed limits, watchdog and e-stop |
-| **Mapping (SLAM)** | ✅ Working | Builds an occupancy map of the warehouse floor live |
-| **Autonomous exploration** | ✅ Working | Frontier-based exploration that maps unknown areas with no operator |
-| **Point-to-point navigation** | ✅ Working | Click a goal on the map or use saved waypoints (dock, rack, staging lane) |
-| **Object / person detection** | ✅ Working | YOLO detections drawn live over the camera feed and published as ROS percepts |
-| **Skill system** | ✅ Working | Typed `RunSkill` action with mode gating (`goto`, `explore_room`, `look_around`, `stop`, …) |
-| **Cargo pick & place** | 🚧 In progress | Lift/fork mechanism, load detection and docking to cargo |
-| **AI task layer** | 🚧 Scaffold | LLM decision node and MCP server that turn natural-language orders into skills |
-| **Fleet coordination** | 📋 Planned | Several robots sharing one site map and task queue |
-
----
 
 ## System architecture
 
@@ -315,24 +297,6 @@ ros2 action send_goal /run_skill robot_interfaces/action/RunSkill "{skill: goto,
 
 > ⚠️ Test new motion code with the drive wheels off the ground or in a cleared area. Never run
 > autonomous modes near people without a physical e-stop within reach.
-
----
-
-## Roadmap
-
-- [x] Web supervision dashboard
-- [x] SLAM mapping and Nav2 navigation
-- [x] Autonomous frontier exploration
-- [x] Live YOLO detection overlay
-- [x] Typed skill and mode framework
-- [ ] Lift / fork mechanism and `robot_manipulation` control
-- [ ] Cargo detection and pose estimation (pallets, crates, fiducial tags)
-- [ ] Depth fusion for 3D percepts
-- [ ] Precision docking to cargo and loading bays
-- [ ] Pick → transport → place mission pipeline
-- [ ] LLM task layer with natural-language orders through MCP
-- [ ] Multi-robot coordination and a shared task queue
-- [ ] Weatherproofing for outdoor quay operation
 
 ---
 
