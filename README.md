@@ -1,310 +1,351 @@
-# UGV Beast Robot Workspace
+# Autonomous Cargo Handling Robots for Ports and Marine Warehouses
 
-A modern web dashboard and ROS 2 extension layer for the **Waveshare UGV Beast** — built to sit
-cleanly *on top of* Waveshare's own stack without ever modifying it. Drive the robot, watch its
-camera, visualize its sensors, run SLAM/Nav2, and manage it all from a browser — on your phone,
-tablet, or laptop, no ROS tooling required on the client side.
+An autonomous ground robot for moving cargo around port terminals, dock sheds and marine
+warehouses. It maps its surroundings, plans routes between pickup and drop-off points, detects
+people and obstacles with on-board vision, and can be driven, monitored and tasked from any
+browser on the site network.
 
-> **Hardware this was built for:** Waveshare UGV Beast (tracked chassis) · Raspberry Pi 5 ·
-> ESP32 sub-controller · LDRobot LD06 LiDAR · Luxonis OAK-D stereo camera · ROS 2 Humble.
+Built on **ROS 2 Humble**, with a **FastAPI + React** web dashboard, **Nav2 + SLAM** for
+autonomous navigation, **YOLO** object detection, and an **LLM / MCP** layer so the robot can
+eventually take high-level instructions like *"move pallet B3 to dock 2"*.
 
 ---
 
 ## Contents
 
-- [What's in here](#whats-in-here)
+- [Why](#why)
+- [Capabilities](#capabilities)
 - [System architecture](#system-architecture)
-- [Dashboard features](#dashboard-features)
-- [Prerequisites](#prerequisites)
+- [Repository layout](#repository-layout)
+- [Hardware](#hardware)
 - [Getting started](#getting-started)
-- [Using the dashboard](#using-the-dashboard)
-- [Development environment](#development-environment-wsl--pi)
+- [Running the robot](#running-the-robot)
+- [Web dashboard](#web-dashboard)
+- [Skills and modes](#skills-and-modes)
+- [Custom ROS interfaces](#custom-ros-interfaces)
+- [Safety](#safety)
+- [Roadmap](#roadmap)
 - [Documentation](#documentation)
-- [Safety & design principles](#safety--design-principles)
 
 ---
 
-## What's in here
+## Why
 
-This repository is **not** the Waveshare firmware/ROS stack that ships with the robot — that lives
-separately on the Raspberry Pi (Waveshare's `ugv_ws`) and is treated as **read-only**. Instead,
-this is a self-contained ROS 2 workspace that talks to the Waveshare stack purely through standard
-ROS interfaces (topics, services, actions, TF), so it stays compatible even as Waveshare updates
-their own software.
+Ports and marine warehouses spend a lot of labour on short, repetitive moves: containers, pallets
+and crates going between quay, staging area, storage racks and loading bays. These sites are also
+hard for robots. They are large, they change all the time, and people, forklifts and trucks share
+the same space. Floors can be wet, the light changes, and Wi-Fi is often weak.
 
-| Package | Runs on | Role |
+This project is a working platform for that problem. It covers the navigation, perception,
+supervision and task layers an autonomous cargo handler needs, on hardware that's cheap enough to
+iterate on.
+
+---
+
+## Capabilities
+
+| Area | Status | What it does |
 |---|---|---|
-| **`robot_dashboard`** | Pi | The web dashboard — FastAPI + rclpy backend, React/TypeScript frontend. The main deliverable of this repo. |
-| `robot_interfaces` | Pi + dev machine | Shared custom message/service/action definitions. |
-| `robot_perception` | Pi | Scaffold: consumes camera/LiDAR, publishes structured perception. |
-| `robot_navigation` | Pi | Scaffold: typed action wrapping Waveshare's Nav2 stack. |
-| `robot_manipulation` | Pi | Scaffold: pan-tilt gimbal aiming (if fitted). |
-| `robot_skills` | Pi | Scaffold: behavior/skill library. |
-| `robot_bringup` | Pi + dev machine | Launch files that compose the packages above. |
-| `robot_ai` | Dev machine | Scaffold: LLM decision layer. |
-| `robot_mcp` | Dev machine | Scaffold: MCP server exposing the ROS graph as AI tools. |
-
-The dashboard is fully built and working today; the `robot_ai` / `robot_perception` / etc.
-packages are intentionally-minimal scaffolds — extension points for wiring in your own
-navigation, perception, or LLM-driven behavior later.
+| **Remote supervision** | ✅ Working | Browser dashboard with live telemetry, camera, LiDAR, map and logs |
+| **Manual control** | ✅ Working | Joystick, keyboard or gamepad driving, with server-side speed limits, watchdog and e-stop |
+| **Mapping (SLAM)** | ✅ Working | Builds an occupancy map of the warehouse floor live |
+| **Autonomous exploration** | ✅ Working | Frontier-based exploration that maps unknown areas with no operator |
+| **Point-to-point navigation** | ✅ Working | Click a goal on the map or use saved waypoints (dock, rack, staging lane) |
+| **Object / person detection** | ✅ Working | YOLO detections drawn live over the camera feed and published as ROS percepts |
+| **Skill system** | ✅ Working | Typed `RunSkill` action with mode gating (`goto`, `explore_room`, `look_around`, `stop`, …) |
+| **Cargo pick & place** | 🚧 In progress | Lift/fork mechanism, load detection and docking to cargo |
+| **AI task layer** | 🚧 Scaffold | LLM decision node and MCP server that turn natural-language orders into skills |
+| **Fleet coordination** | 📋 Planned | Several robots sharing one site map and task queue |
 
 ---
 
 ## System architecture
 
-### Layered overview
-
-Three layers, each only talking to the one directly below it:
-
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│  BROWSER (any device on your network)                                    │
-│  React SPA — Dashboard · Manual Control+Camera · Sensors · Navigation ·   │
+│  OPERATOR BROWSER  (phone / tablet / control-room PC)                    │
+│  Dashboard · Manual Control + Camera · Sensors · Navigation ·            │
 │  Robot Controls · Logs · Settings                                        │
-└───────────────────────────────▲───────────────────────────────────────────┘
-                                 │ HTTPS/WebSocket (JSON + MJPEG)
-┌───────────────────────────────┴───────────────────────────────────────────┐
-│  robot_dashboard BACKEND  (FastAPI + rclpy, runs on the Pi)               │
-│  One rclpy node, lazy topic subscriptions, safety-gated teleop/e-stop     │
-└───────────────▲────────────────────────────────────────────▲─────────────┘
-                │ /cmd_vel, /goal_pose, actions            │ /scan, /odom,
-                │ SLAM/Nav2 launch control                  │ /tf, camera
-┌───────────────┴────────────────────────────────────────────┴─────────────┐
-│  WAVESHARE ROS 2 STACK  (ugv_ws, Docker — never modified)          │
-│  ugv_bringup · ugv_driver · ugv_base_node · Nav2 · SLAM · depthai_ros     │
-└───────────────▲───────────────────────────────────────────────────────────┘
-                │ UART (JSON protocol) @115200
-┌───────────────┴───────────────────────────────────────────────────────────┐
-│  ESP32 SUB-CONTROLLER                                                    │
-│  motors · IMU · magnetometer · wheel encoders · LED · battery monitor    │
-└─────────────────────────────────────────────────────────────────────────┘
+└───────────────────────────────▲──────────────────────────────────────────┘
+                                │ HTTP / WebSocket (JSON + MJPEG)
+┌───────────────────────────────┴──────────────────────────────────────────┐
+│  ON-ROBOT COMPUTER  (Raspberry Pi 5, ROS 2 Humble in Docker)             │
+│                                                                          │
+│  robot_dashboard ─ robot_skills ─ robot_navigation ─ robot_perception    │
+│        │               │               │                  │              │
+│        └──── /cmd_vel ─┴── Nav2 + SLAM ┴── /scan, camera, /odom, TF ─────│
+└───────────────▲──────────────────────────────────────────────────────────┘
+                │ serial
+┌───────────────┴──────────────────────────────────────────────────────────┐
+│  LOW-LEVEL CONTROLLER  — drive motors · encoders · IMU · battery · lights │
+└──────────────────────────────────────────────────────────────────────────┘
+
+            ▲ CycloneDDS / HTTP over the site network
+┌───────────┴──────────────────────────────────────────────────────────────┐
+│  OFF-BOARD GPU STATION  — YOLO detector · robot_ai (LLM) · robot_mcp     │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Hardware architecture
+Light, latency-critical work (drivers, teleop safety, navigation) runs **on the robot**. Heavy
+inference (YOLO, LLM) runs on an **off-board GPU station** and talks to the robot over DDS or
+plain HTTP.
 
-```mermaid
-flowchart TB
-  subgraph Pi["Raspberry Pi 5"]
-    subgraph Docker["Docker container (--network host --privileged)"]
-      ROS["Waveshare ROS 2 stack<br/>+ robot_dashboard"]
-    end
-  end
-  ESP["ESP32 sub-controller"]
-  MOT["Track motors L/R"]
-  IMU["IMU + magnetometer"]
-  ENC["Wheel encoders"]
-  LED["LED"]
-  LIDAR["LDRobot LD06 LiDAR"]
-  CAM["OAK-D stereo camera"]
-  BATT["3S LiPo battery"]
-
-  ROS <-->|"UART, JSON protocol"| ESP
-  ESP --> MOT & IMU & ENC & LED
-  BATT --> ESP
-  ROS <-->|USB| LIDAR
-  ROS <-->|USB| CAM
-```
-
-### Dashboard data flow
+### Data flow
 
 ```mermaid
 flowchart LR
-  ESP["ESP32"] --> bringup["ugv_bringup / ugv_driver"]
-  bringup --> base["base_node (EKF)"]
-  base -->|/odom, TF| bridge
-  LIDAR["LD06"] -->|/scan| bridge
-  CAM["OAK-D"] -->|compressed image| bridge
+  LIDAR["2D LiDAR"] -->|/scan| bridge
+  CAM["Stereo camera"] -->|compressed image| bridge
+  BASE["Base controller"] -->|/odom, TF| bridge
 
-  subgraph dashboard["robot_dashboard backend"]
-    bridge["RosBridge<br/>(one rclpy node)"]
-    teleop["TeleopService<br/>(clamp · watchdog · e-stop)"]
-    camsvc["CameraService<br/>(MJPEG re-mux)"]
-    nav["Nav2 action client"]
-    ws["WebSocket manager"]
+  subgraph robot["On-robot"]
+    bridge["Dashboard RosBridge"]
+    teleop["TeleopService<br/>clamp · watchdog · e-stop"]
+    skills["robot_skills<br/>RunSkill server"]
+    nav["robot_navigation<br/>NavigateTo → Nav2"]
   end
 
-  bridge --> teleop --> |/cmd_vel| bringup
-  bridge --> camsvc
-  bridge --> nav -->|navigate_to_pose| Nav2["Waveshare Nav2"]
-  bridge --> ws --> Browser["React frontend"]
-  camsvc -->|MJPEG| Browser
+  subgraph gpu["GPU station"]
+    yolo["YOLO detector"]
+    ai["robot_ai / robot_mcp"]
+  end
+
+  bridge --> teleop -->|/cmd_vel| BASE
+  skills --> nav -->|navigate_to_pose| Nav2["Nav2 + SLAM"]
+  bridge -->|MJPEG| yolo -->|/percepts| bridge
+  ai -->|RunSkill goals| skills
+  bridge -->|WebSocket| UI["React dashboard"]
 ```
 
-### Extension points
+---
 
-Build your own perception/navigation/AI code against these stable seams — never edit the Waveshare
-workspace directly:
+## Repository layout
 
-| Seam | How |
+```
+.
+├── src/
+│   ├── robot_interfaces/    # Custom msgs / srvs / actions (Percept, NavigateTo, RunSkill, SetMode)
+│   ├── robot_dashboard/     # FastAPI + rclpy backend, React/TypeScript frontend
+│   ├── robot_navigation/    # NavigateTo action server wrapping Nav2
+│   ├── robot_perception/    # LiDAR/camera percepts + YOLO detector node
+│   ├── robot_skills/        # RunSkill action server + behaviour mode server
+│   ├── robot_manipulation/  # Actuator control (camera mount now, lift/fork mechanism next)
+│   ├── robot_ai/            # LLM decision layer (GPU station)
+│   ├── robot_mcp/           # MCP server exposing the robot as AI tools (GPU station)
+│   └── robot_bringup/       # Launch files: robot, GPU station, explore + mapping
+├── dev/                     # Env scripts, CycloneDDS config, standalone GPU detector
+├── docs/                    # Interface, navigation, sensor and dev-setup reference
+├── build_pi.sh              # Build the on-robot packages
+└── build_wsl.sh             # Build the GPU-station packages
+```
+
+| Package | Runs on | Role |
+|---|---|---|
+| `robot_dashboard` | Robot | Web supervision and control console |
+| `robot_interfaces` | Both | Shared message, service and action definitions |
+| `robot_navigation` | Robot | Typed `NavigateTo` action with cancellation passed through to Nav2 |
+| `robot_perception` | Robot + GPU | LiDAR percepts on the robot, YOLO detection on the GPU |
+| `robot_skills` | Robot | Named skills, gated by the current behaviour mode |
+| `robot_manipulation` | Robot | Actuator control for the handling mechanism |
+| `robot_bringup` | Both | Launch composition |
+| `robot_ai` | GPU | LLM that picks which skill to run |
+| `robot_mcp` | GPU | `drive`, `navigate_to`, `run_skill`, `get_state` as MCP tools |
+
+---
+
+## Hardware
+
+| Subsystem | Current build |
 |---|---|
-| **Drive** | Publish `geometry_msgs/Twist` on `/cmd_vel`. |
-| **Perceive** | Subscribe `/scan` (LiDAR), the camera's compressed image topic, `/odom`, and TF. |
-| **Navigate** | Use Nav2's `navigate_to_pose` action, or publish `/goal_pose`. |
-| **React to behaviors** | Waveshare's `behavior` action (string-command based) for simple triggers. |
-| **Add hardware** | Extend `robot_manipulation` for a gimbal/arm; the URDF and TF frames are ready for it. |
+| Compute | Raspberry Pi 5 (on robot) + NVIDIA GPU workstation (off-board) |
+| Middleware | ROS 2 Humble, CycloneDDS |
+| Localisation sensors | 2D LiDAR (LD06), IMU, wheel encoders |
+| Vision | OAK-D stereo camera |
+| Drive | Differential drive through a serial low-level controller |
+| Power | Lithium battery pack with voltage monitoring |
+| Cargo handling | Lift / fork mechanism (in development) |
 
-Full reverse-engineered documentation of the Waveshare stack — every topic, service, action, TF
-frame, and hardware detail — is in [`docs/`](docs/INDEX.md).
-
----
-
-## Dashboard features
-
-- **Live telemetry** — battery, CPU/memory/temperature, ROS graph health, pose.
-- **Manual Control** — virtual joystick, keyboard (WASD/arrows), and gamepad support, with the
-  live camera feed on the same page (drive while watching). Server-enforced speed clamps, a
-  300 ms input watchdog, single-driver lease (only one client drives at a time), and a hard
-  e-stop that overrides everything.
-- **Camera** — MJPEG stream, fullscreen, snapshot, and browser-side recording.
-- **Sensors** — live LiDAR scan view, IMU/compass, odometry trail, TF health.
-- **Navigation** — occupancy-grid map view, click-to-send-goal, saved waypoints, Nav2 status/cancel.
-- **Robot Controls** — start/stop SLAM (Cartographer/GMapping) and Nav2, save maps, toggle LEDs —
-  all via an allowlisted launch manager that only ever runs Waveshare's own launch files.
-- **Logs** — live `/rosout` stream with level filtering, search, and export.
-- **Settings** — control-token management, ROS domain/DDS info.
-
-All control actions (driving, e-stop, SLAM, lights, reboot) require an auth token — without one,
-the dashboard is fully read-only.
-
----
-
-## Prerequisites
-
-- A Waveshare UGV Beast with its own software already set up and working (this project builds
-  *on top of* that — see Waveshare's own documentation for initial robot setup).
-- Raspberry Pi 5 running the Waveshare Docker image, reachable over SSH and your LAN.
-- ROS 2 Humble (already present in the Waveshare Docker image on the Pi).
-- Node.js (LTS) on whichever machine you build the frontend on.
-- A development machine on the same network (Linux, WSL2, or macOS) for building and deploying.
+See [`docs/HARDWARE.md`](docs/HARDWARE.md) for wiring and device details.
 
 ---
 
 ## Getting started
 
+### Prerequisites
+
+- Robot computer running ROS 2 Humble, with the base, LiDAR and camera drivers working
+- Development / GPU machine on the same network (Linux or WSL2), with ROS 2 Humble
+- Node.js LTS for building the dashboard frontend
+- Optional: an NVIDIA GPU for real-time YOLO
+
 ### 1. Clone and configure
 
 ```bash
-git clone https://github.com/<your-username>/ugv-beast-robot-ws.git ~/robot_ws
+git clone https://github.com/Greninja44/Autonomous-Cargo-Handling-Robots-for-Ports-and-Marine-Warehouses.git ~/robot_ws
 cd ~/robot_ws
 cp src/robot_dashboard/config/dashboard.yaml.example src/robot_dashboard/config/dashboard.yaml
 ```
 
-Edit `src/robot_dashboard/config/dashboard.yaml` and set a control token (leaving it unset keeps
-the dashboard permanently read-only — safe default, but you won't be able to drive):
+Set a control token in `dashboard.yaml`. Without one the dashboard stays read-only:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 ```
 
-### 2. Build the frontend
+### 2. Build the dashboard frontend
 
 ```bash
 cd src/robot_dashboard/frontend
-npm install
-npm run build
+npm install && npm run build
 cd ~/robot_ws
 ```
 
 ### 3. Build the ROS packages
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon build --packages-select robot_interfaces robot_dashboard
+# On the robot
+./build_pi.sh
+
+# On the GPU station
+./build_wsl.sh
 ```
 
-### 4. Deploy to the Pi
+### 4. Deploy to the robot
 
 ```bash
 rsync -az --exclude build --exclude install --exclude log --exclude node_modules \
-  ~/robot_ws/ <pi-user>@<pi-ip>:~/robot_ws/
+  ~/robot_ws/ <robot-user>@<robot-ip>:~/robot_ws/
 ```
 
-Then, inside the Pi's ROS container:
+Then run `./build_pi.sh` on the robot.
+
+---
+
+## Running the robot
+
+**On the robot:**
 
 ```bash
-source /opt/ros/humble/setup.bash
-cd ~/robot_ws
-colcon build --packages-select robot_interfaces robot_dashboard
-```
-
-### 5. Launch
-
-Bring up the Waveshare drivers (LiDAR, IMU, motor control) and the dashboard together:
-
-```bash
-# Waveshare stack (adjust env vars to your hardware — see docs/HARDWARE.md and docs/LIDAR.md)
-export UGV_MODEL=ugv_beast
-export LDLIDAR_MODEL=ld06
-ros2 launch ugv_bringup bringup_lidar.launch.py &
-
-# Camera (if fitted)
-ros2 launch ugv_vision oak_d_lite.launch.py &
-
-# Dashboard
 source ~/robot_ws/install/setup.bash
-ros2 launch robot_dashboard dashboard.launch.py
+ros2 launch robot_bringup robot_pi.launch.py       # dashboard, skills, navigation, perception
 ```
 
-Open `http://<pi-ip>:8080` in a browser.
+**Autonomous exploration and live mapping:**
+
+```bash
+ros2 launch robot_bringup explore_mapping.launch.py
+```
+
+**On the GPU station:**
+
+```bash
+source ~/robot_ws/install/setup.bash
+ros2 launch robot_bringup robot_wsl.launch.py      # YOLO detector, AI node, MCP server
+```
+
+If DDS discovery between machines isn't available, run the HTTP-only detector instead:
+
+```bash
+~/robot_ws/.venv-detector/bin/python3 dev/gpu_detector.py \
+  --url http://<robot-ip>:8080 --token <control-token>
+```
+
+Then open **`http://<robot-ip>:8080`** in a browser.
 
 ---
 
-## Using the dashboard
+## Web dashboard
 
-| Page | What it's for |
+| Page | Purpose |
 |---|---|
-| **Dashboard** | At-a-glance health: battery, ROS status, pose, system load. |
-| **Manual Control** | Drive with joystick/keyboard/gamepad while watching the live camera feed. Enter your control token here to unlock. |
-| **Sensors** | LiDAR scan, IMU/compass, odometry trail, TF status. |
-| **Navigation** | View the SLAM map, click to send a goal, save/reuse waypoints. |
-| **Robot Controls** | Start/stop SLAM and Nav2, save maps, toggle lights. |
-| **Logs** | Live ROS log stream with filtering and export. |
-| **Settings** | Control token, connection/DDS info. |
+| **Dashboard** | Battery, system load, ROS health, pose at a glance |
+| **Manual Control** | Joystick / WASD / gamepad driving next to the live camera with the YOLO overlay |
+| **Sensors** | LiDAR scan, IMU and compass, odometry trail, TF health |
+| **Navigation** | Live map, click-to-goal, saved waypoints (docks, racks, staging lanes), cancel |
+| **Robot Controls** | Start or stop SLAM and Nav2, save maps, lights |
+| **Logs** | Live `/rosout` with filtering, search and export |
+| **Settings** | Control token, ROS domain and DDS information |
 
 ---
 
-## Development environment (WSL ↔ Pi)
+## Skills and modes
 
-If you develop on Windows via WSL2, GUI tools (RViz2, rqt, Foxglove) can run natively on the WSL
-side while the Pi runs only drivers — no X11 forwarding needed. This needs WSL2 mirrored
-networking and matching CycloneDDS configuration on both machines.
+The robot always has one **behaviour mode**, set through the `SetMode` service: `idle`,
+`teleop`, `explore`, `track`, `dock` or `ai`. Skills that move the robot only run in an
+autonomous mode, so an automated task can't fight a human who is holding the joystick.
 
-Full step-by-step setup (SSH keys, `.wslconfig`, CycloneDDS, VS Code Remote-SSH) is in
-[`docs/DEV_SETUP.md`](docs/DEV_SETUP.md). Convenience scripts: [`dev/`](dev/).
+| Skill | What it does |
+|---|---|
+| `stop` | Zero velocity. Allowed in every mode as a safety override |
+| `goto` | Navigate to a pose through `robot_navigation` |
+| `rotate360` | Turn once in place |
+| `look_around` | Turn with pauses at 8 headings to survey the area |
+| `explore_room` | Frontier-based autonomous exploration |
+| `demo` | Test skill for checking the mode gate |
+
+Planned cargo skills: `dock_to_load`, `pick`, `place`, `deliver`, `return_home`.
+
+```bash
+ros2 action send_goal /run_skill robot_interfaces/action/RunSkill "{skill: goto, args: ['x=2.0','y=1.5']}"
+```
+
+---
+
+## Custom ROS interfaces
+
+| Interface | Type | Purpose |
+|---|---|---|
+| `Percept` | msg | One detection: label, confidence, position, bearing, normalised bounding box |
+| `NavigateTo` | action | Typed navigation goal with tolerance; reports distance remaining |
+| `RunSkill` | action | Run a named skill with `key=value` args; reports progress |
+| `SetMode` | srv | Change the robot's behaviour mode |
+
+---
+
+## Safety
+
+- **Read-only by default.** Driving, SLAM control, lights and reboot all need a control token.
+- **Server-side teleop protection.** Speed limits, a 300 ms input watchdog that stops the robot
+  automatically, a single-driver lease, and a hard e-stop that overrides everything.
+- **Mode-gated autonomy.** Motion skills can't run while a human has control.
+- **Allowlisted launches only.** The dashboard can only start a fixed set of launch files, never
+  arbitrary commands.
+- **Destructive actions are opt-in.** Reboot and shutdown stay disabled unless a config flag
+  turns them on.
+
+> ⚠️ Test new motion code with the drive wheels off the ground or in a cleared area. Never run
+> autonomous modes near people without a physical e-stop within reach.
+
+---
+
+## Roadmap
+
+- [x] Web supervision dashboard
+- [x] SLAM mapping and Nav2 navigation
+- [x] Autonomous frontier exploration
+- [x] Live YOLO detection overlay
+- [x] Typed skill and mode framework
+- [ ] Lift / fork mechanism and `robot_manipulation` control
+- [ ] Cargo detection and pose estimation (pallets, crates, fiducial tags)
+- [ ] Depth fusion for 3D percepts
+- [ ] Precision docking to cargo and loading bays
+- [ ] Pick → transport → place mission pipeline
+- [ ] LLM task layer with natural-language orders through MCP
+- [ ] Multi-robot coordination and a shared task queue
+- [ ] Weatherproofing for outdoor quay operation
 
 ---
 
 ## Documentation
 
-The [`docs/`](docs/INDEX.md) folder has full reverse-engineered documentation of the Waveshare stack,
-gathered through read-only static analysis and live ROS introspection:
-
 | Doc | Contents |
 |---|---|
-| [SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) | Full architecture, diagrams, extension points |
-| [PACKAGE_SUMMARY.md](docs/PACKAGE_SUMMARY.md) | Every Waveshare package, node, and executable |
-| [TOPICS.md](docs/TOPICS.md) / [SERVICES.md](docs/SERVICES.md) / [ACTIONS.md](docs/ACTIONS.md) | Full ROS interface reference |
-| [TF_TREE.md](docs/TF_TREE.md) | Live TF tree and frame origins |
-| [HARDWARE.md](docs/HARDWARE.md) | ESP32 protocol, sensors, power, device map |
-| [NAVIGATION.md](docs/NAVIGATION.md) | Nav2, SLAM, localization options |
-| [CAMERA.md](docs/CAMERA.md) / [LIDAR.md](docs/LIDAR.md) | Camera and LiDAR driver details |
-| [DOCKER.md](docs/DOCKER.md) | Container image, mounts, networking |
-| [DASHBOARD_DESIGN.md](docs/DASHBOARD_DESIGN.md) | The dashboard's own design rationale |
-| [DEV_SETUP.md](docs/DEV_SETUP.md) | Dev environment setup (WSL/CycloneDDS/VS Code) |
-
----
-
-## Safety & design principles
-
-- **The Waveshare workspace is never modified.** Everything here talks to it only through ROS
-  topics, services, actions, and TF — reinstalling or updating Waveshare's own software won't
-  break this project.
-- **Read-only by default.** No control token configured = the dashboard cannot drive the robot,
-  change lights, or run SLAM, no matter who connects.
-- **Server-side teleop safety.** Speed clamps, a 300 ms watchdog (stale input → auto-stop), a
-  single-driver lease, and a hard e-stop are all enforced in the backend — a flaky client
-  connection can't leave the robot driving blind.
-- **Allowlisted actions only.** The launch manager (SLAM/Nav2 start-stop) only ever runs a fixed
-  set of Waveshare's own launch files — never arbitrary commands.
-- **Destructive actions are opt-in.** Reboot/shutdown are disabled by default and require an
-  explicit config flag even with a valid token.
+| [SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) | Architecture and extension points |
+| [TOPICS.md](docs/TOPICS.md) · [SERVICES.md](docs/SERVICES.md) · [ACTIONS.md](docs/ACTIONS.md) | ROS interface reference |
+| [TF_TREE.md](docs/TF_TREE.md) | Coordinate frames |
+| [NAVIGATION.md](docs/NAVIGATION.md) | Nav2, SLAM, localisation, exploration |
+| [CAMERA.md](docs/CAMERA.md) · [LIDAR.md](docs/LIDAR.md) | Sensor pipelines |
+| [HARDWARE.md](docs/HARDWARE.md) | Electronics and wiring |
+| [DOCKER.md](docs/DOCKER.md) | Container setup |
+| [DASHBOARD_DESIGN.md](docs/DASHBOARD_DESIGN.md) | Dashboard design |
+| [DEV_SETUP.md](docs/DEV_SETUP.md) | Dev environment (WSL, CycloneDDS, VS Code) |
